@@ -156,7 +156,107 @@
   var BASE_URL = "";
   try { localStorage.setItem("chat-demo:api-key", "local"); } catch (e) {}
 
-  var _fetch = window.fetch.bind(window);
+  var _rawFetch = window.fetch.bind(window);
+
+  /* ===== PoW：每次对话前解一次 DeepSeekHashV1（仿 DeepSeek 网页版） =====
+     先 POST /api/v0/chat/create_pow_challenge 拿 challenge/salt/difficulty/expire_at，
+     再用 sha3_wasm_bg.wasm 求解，答案 base64(JSON) 放进 x-ds-pow-response 请求头。 */
+  var _powWasmPromise = null;
+  var _powEnc = new TextEncoder();
+  var _powWasmUrl = "./assets/sha3_wasm_bg.wasm";
+
+  function _powLoadWasm() {
+    if (_powWasmPromise) return _powWasmPromise;
+    _powWasmPromise = (async function () {
+      var res = await _rawFetch(_powWasmUrl, { cache: "force-cache" });
+      if (!res.ok) throw new Error("PoW WASM 加载失败（" + res.status + "）");
+      var buf = await res.arrayBuffer();
+      var out = await WebAssembly.instantiate(buf, {});
+      return out.instance.exports;
+    })();
+    _powWasmPromise.catch(function () { _powWasmPromise = null; });
+    return _powWasmPromise;
+  }
+
+  function _powSolve(ex, challenge, prefix, difficulty) {
+    var cb = _powEnc.encode(challenge);
+    var pb = _powEnc.encode(prefix);
+    var retPtr = ex.__wbindgen_add_to_stack_pointer(-16);
+    try {
+      var cPtr = ex.__wbindgen_export_0(cb.length, 1);
+      new Uint8Array(ex.memory.buffer).set(cb, cPtr);
+      var pPtr = ex.__wbindgen_export_0(pb.length, 1);
+      new Uint8Array(ex.memory.buffer).set(pb, pPtr);
+      ex.wasm_solve(retPtr, cPtr, cb.length, pPtr, pb.length, difficulty);
+      var dv = new DataView(ex.memory.buffer);
+      var status = dv.getInt32(retPtr, true);
+      var answer = dv.getFloat64(retPtr + 8, true);
+      if (status !== 1 || !Number.isSafeInteger(answer) || answer < 0) {
+        throw new Error("PoW 求解失败");
+      }
+      return answer;
+    } finally {
+      try { ex.__wbindgen_add_to_stack_pointer(16); } catch (e) {}
+    }
+  }
+
+  function _powB64(str) {
+    var bytes = _powEnc.encode(str);
+    var bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  async function _powHeader(targetPath) {
+    var res = await _rawFetch("/api/v0/chat/create_pow_challenge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({ target_path: targetPath })
+    });
+    if (!res.ok) throw new Error("PoW 挑战获取失败（" + res.status + "）");
+    var j = await res.json();
+    var ch = j && j.data && j.data.biz_data && j.data.biz_data.challenge;
+    if (!ch && j && j.data && j.data.challenge) ch = j.data.challenge;
+    if (!ch) throw new Error("PoW 挑战格式不正确");
+
+    var ex = await _powLoadWasm();
+    var difficulty = Number(ch.difficulty);
+    var expireAt = Number(ch.expire_at);
+    var salt = String(ch.salt || "");
+    var challenge = String(ch.challenge || "").toLowerCase();
+    var prefix = salt + "_" + expireAt + "_";
+    var answer = _powSolve(ex, challenge, prefix, difficulty);
+
+    return _powB64(JSON.stringify({
+      algorithm: "DeepSeekHashV1",
+      challenge: challenge,
+      salt: salt,
+      answer: answer,
+      signature: ch.signature,
+      target_path: targetPath
+    }));
+  }
+
+  function _fetch(input, init) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    var method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+    var isChat = method === "POST" && /\/v1\/(messages|chat\/completions)(\?|#|$)/.test(url);
+    if (!isChat) return _rawFetch(input, init);
+
+    return _powHeader("/api/v0/chat/completion").then(function (pow) {
+      var headers = new Headers((init && init.headers) || (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined));
+      headers.set("x-ds-pow-response", pow);
+      if (!init && typeof Request !== "undefined" && input instanceof Request) {
+        return _rawFetch(new Request(input, { headers: headers }));
+      }
+      var next = {};
+      if (init) {
+        for (var k in init) next[k] = init[k];
+      }
+      next.headers = headers;
+      return _rawFetch(input, next);
+    });
+  }
 
   /* ===== 附件解析：PDF / DOCX 尽力提取正文（需要联网加载解析库） ===== */
   var _scriptCache = {};

@@ -15,6 +15,10 @@
 - 平滑打字机输出：只在检测到上游「攒包」（单块 ≥ 12 字）时启用，正常逐字流原样透传
 - 过滤模型误吐出的工具调用标记（DSML），不再显示 `<|...` 乱码
 - 长回答保护：`max_tokens` 保底 8192、上限 65536，修复「不开智能搜索时 422 回复空气」（上游不接受 `latest_reminder` 角色，代理里统一转成 `user`）
+- **每次对话强制 PoW（仿 DeepSeek 网页版，无登录 / 无邀请码）**：
+  - 浏览器先 `POST /api/v0/chat/create_pow_challenge` 拿到 `challenge` / `salt` / `difficulty` / `expire_at`
+  - 用 `public/assets/sha3_wasm_bg.wasm` 求解（`DeepSeekHashV1`：SHA3-256 跳过第 0 轮，只跑 1..23 轮），答案放进 `x-ds-pow-response` 请求头
+  - 答案一次性使用、300 秒过期；缺失 / 算错 / 过期 / 复用统一返回 `40301 INVALID_POW_RESPONSE`
 - 限流与防护：
   - 单 IP 10 秒 20 次 / 每小时 400 次
   - 全站每天 20000 次兜底（Netlify Blobs）
@@ -26,10 +30,10 @@
 
 ```
 public/                       前端页面（纯静态）
-  index.html                  页面 + 搜索/浏览/标题等客户端 shim
-  assets/                     前端 JS/CSS
+  index.html                  页面 + PoW/搜索/浏览/标题等客户端 shim
+  assets/                     前端 JS/CSS + sha3_wasm_bg.wasm（PoW 求解用）
 netlify/
-  edge-functions/api.js       代理：/v1/* 转发、/api/search、/api/read、限流、角色清洗
+  edge-functions/api.js       代理：/v1/* 转发、/api/search、/api/read、PoW 签验、限流、角色清洗
 netlify.toml                  Netlify 发布配置
 local-server.js               本地预览服务器（复用同一个 api.js）
 smooth-sse.js                 平滑输出脚本（已内联进 public/index.html，留作源码参考）
@@ -44,7 +48,9 @@ smooth-sse.js                 平滑输出脚本（已内联进 public/index.htm
    |---|---|
    | `GINKA_API_KEY` | 上游 `api.ginka.cloud` 的 Key（**必须**，服务端用） |
    | `UPSTREAM` | 上游地址，默认 `https://api.ginka.cloud` |
-   | `BLOBS_TOKEN` | 可选：Netlify 个人访问令牌，用于全站每日计数 |
+   | `BLOBS_TOKEN` | 可选但建议：Netlify 个人访问令牌，用于全站每日计数和 PoW 一次性标记（没配则退回单 isolate 内存，重放防护会变弱） |
+   | `POW_SECRET` | 可选：PoW 挑战的 HMAC 密钥；默认由服务端 Key 派生，建议单独设置一个随机长字符串 |
+   | `POW_DIFFICULTY` | 可选：PoW 难度，默认 `144000` |
    | `RL_IP_BURST` / `RL_IP_HOUR` / `RL_ALL_PER_DAY` | 可选：限流阈值 |
 
    > `SITE_ID` 是 Netlify 保留变量，会自动注入，不需要手动配置。

@@ -20,7 +20,7 @@ import { getStore } from "@netlify/blobs";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": SITE_ORIGIN,
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, Accept, X-Requested-With",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, Accept, X-Requested-With, X-Ds-Pow-Response",
   "Access-Control-Max-Age": "86400",
   Vary: "Origin"
 };
@@ -597,6 +597,357 @@ async function handleRead(url) {
   });
 }
 
+/* ===== PoW（仿 DeepSeek 网页版：每次对话前解一次 DeepSeekHashV1 证明） ===== */
+// 流程：浏览器 POST /api/v0/chat/create_pow_challenge 拿到 challenge/salt/difficulty/expire_at
+//       → 用 WASM 求解（sha3_wasm_bg.wasm，DeepSeekHashV1 = SHA3-256 跳过 round 0，只跑 1..23 轮）
+//       → base64(JSON) 放进 x-ds-pow-response 请求头
+// 本文件负责：签 challenge、验签、验哈希、校验过期（300 秒）、一次性（用过即废，复用 → 40301）。
+//
+// 说明：challenge 的元数据（expire_at / difficulty）以「随机串.过期时间.难度」的形式放在 salt 里，
+// 并全部纳入 HMAC 签名，所以校验不依赖跨 isolate 的临时存储；
+// 「一次性」用 Netlify Blobs 的 onlyIfNew 原子写入做已用标记（无 Blobs 时退回内存）。
+
+const powTextEncoder = new TextEncoder();
+const powMask = (1n << 64n) - 1n;
+
+const POW_RC = [
+  0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
+  0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
+  0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
+  0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
+  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
+  0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
+];
+
+function powRotl64(v, k) {
+  if (k === 0) return v & powMask;
+  return ((v << BigInt(k)) | (v >> BigInt(64 - k))) & powMask;
+}
+
+function powKeccakF23(s) {
+  let [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24] = s;
+
+  for (let r = 1; r < 24; r++) {
+    const c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
+    const c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+    const c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
+    const c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
+    const c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
+    const d0 = c4 ^ powRotl64(c1, 1);
+    const d1 = c0 ^ powRotl64(c2, 1);
+    const d2 = c1 ^ powRotl64(c3, 1);
+    const d3 = c2 ^ powRotl64(c4, 1);
+    const d4 = c3 ^ powRotl64(c0, 1);
+
+    a0 ^= d0; a5 ^= d0; a10 ^= d0; a15 ^= d0; a20 ^= d0;
+    a1 ^= d1; a6 ^= d1; a11 ^= d1; a16 ^= d1; a21 ^= d1;
+    a2 ^= d2; a7 ^= d2; a12 ^= d2; a17 ^= d2; a22 ^= d2;
+    a3 ^= d3; a8 ^= d3; a13 ^= d3; a18 ^= d3; a23 ^= d3;
+    a4 ^= d4; a9 ^= d4; a14 ^= d4; a19 ^= d4; a24 ^= d4;
+
+    const b0 = a0;
+    const b10 = powRotl64(a1, 1);
+    const b20 = powRotl64(a2, 62);
+    const b5 = powRotl64(a3, 28);
+    const b15 = powRotl64(a4, 27);
+    const b16 = powRotl64(a5, 36);
+    const b1 = powRotl64(a6, 44);
+    const b11 = powRotl64(a7, 6);
+    const b21 = powRotl64(a8, 55);
+    const b6 = powRotl64(a9, 20);
+    const b7 = powRotl64(a10, 3);
+    const b17 = powRotl64(a11, 10);
+    const b2 = powRotl64(a12, 43);
+    const b12 = powRotl64(a13, 25);
+    const b22 = powRotl64(a14, 39);
+    const b23 = powRotl64(a15, 41);
+    const b8 = powRotl64(a16, 45);
+    const b18 = powRotl64(a17, 15);
+    const b3 = powRotl64(a18, 21);
+    const b13 = powRotl64(a19, 8);
+    const b14 = powRotl64(a20, 18);
+    const b24 = powRotl64(a21, 2);
+    const b9 = powRotl64(a22, 61);
+    const b19 = powRotl64(a23, 56);
+    const b4 = powRotl64(a24, 14);
+
+    a0 = (b0 ^ (~b1 & b2)) & powMask;
+    a1 = (b1 ^ (~b2 & b3)) & powMask;
+    a2 = (b2 ^ (~b3 & b4)) & powMask;
+    a3 = (b3 ^ (~b4 & b0)) & powMask;
+    a4 = (b4 ^ (~b0 & b1)) & powMask;
+    a5 = (b5 ^ (~b6 & b7)) & powMask;
+    a6 = (b6 ^ (~b7 & b8)) & powMask;
+    a7 = (b7 ^ (~b8 & b9)) & powMask;
+    a8 = (b8 ^ (~b9 & b5)) & powMask;
+    a9 = (b9 ^ (~b5 & b6)) & powMask;
+    a10 = (b10 ^ (~b11 & b12)) & powMask;
+    a11 = (b11 ^ (~b12 & b13)) & powMask;
+    a12 = (b12 ^ (~b13 & b14)) & powMask;
+    a13 = (b13 ^ (~b14 & b10)) & powMask;
+    a14 = (b14 ^ (~b10 & b11)) & powMask;
+    a15 = (b15 ^ (~b16 & b17)) & powMask;
+    a16 = (b16 ^ (~b17 & b18)) & powMask;
+    a17 = (b17 ^ (~b18 & b19)) & powMask;
+    a18 = (b18 ^ (~b19 & b15)) & powMask;
+    a19 = (b19 ^ (~b15 & b16)) & powMask;
+    a20 = (b20 ^ (~b21 & b22)) & powMask;
+    a21 = (b21 ^ (~b22 & b23)) & powMask;
+    a22 = (b22 ^ (~b23 & b24)) & powMask;
+    a23 = (b23 ^ (~b24 & b20)) & powMask;
+    a24 = (b24 ^ (~b20 & b21)) & powMask;
+
+    a0 = (a0 ^ POW_RC[r]) & powMask;
+  }
+
+  s[0] = a0; s[1] = a1; s[2] = a2; s[3] = a3; s[4] = a4;
+  s[5] = a5; s[6] = a6; s[7] = a7; s[8] = a8; s[9] = a9;
+  s[10] = a10; s[11] = a11; s[12] = a12; s[13] = a13; s[14] = a14;
+  s[15] = a15; s[16] = a16; s[17] = a17; s[18] = a18; s[19] = a19;
+  s[20] = a20; s[21] = a21; s[22] = a22; s[23] = a23; s[24] = a24;
+}
+
+function powBytesToBigIntLE(bytes, off) {
+  let v = 0n;
+  for (let i = 7; i >= 0; i--) v = (v << 8n) | BigInt(bytes[off + i]);
+  return v;
+}
+
+/** DeepSeekHashV1：SHA3-256 跳过 Keccak-f round 0（只跑 rounds 1..23） */
+function deepseekHashV1(data) {
+  const rate = 136;
+  const s = new Array(25).fill(0n);
+  let off = 0;
+
+  while (off + rate <= data.length) {
+    for (let i = 0; i < rate / 8; i++) s[i] ^= powBytesToBigIntLE(data, off + i * 8);
+    powKeccakF23(s);
+    off += rate;
+  }
+
+  const final = new Uint8Array(rate);
+  final.set(data.subarray(off), 0);
+  final[data.length - off] = 0x06;
+  final[rate - 1] |= 0x80;
+  for (let i = 0; i < rate / 8; i++) s[i] ^= powBytesToBigIntLE(final, i * 8);
+  powKeccakF23(s);
+
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 4; i++) {
+    let v = s[i];
+    for (let j = 0; j < 8; j++) {
+      out[i * 8 + j] = Number(v & 0xffn);
+      v >>= 8n;
+    }
+  }
+  return out;
+}
+
+function powHex(bytes) {
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function powRandomHex(nBytes) {
+  const b = new Uint8Array(nBytes);
+  crypto.getRandomValues(b);
+  return powHex(b);
+}
+
+function powRandomInt(max) {
+  const b = new Uint32Array(1);
+  crypto.getRandomValues(b);
+  return b[0] % max;
+}
+
+function powSecret() {
+  return envGet("POW_SECRET") || ("lmqdd-pow|" + envGet("GINKA_API_KEY"));
+}
+
+async function powHmacHex(message) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw", enc.encode(powSecret()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(message)));
+  return powHex(sig);
+}
+
+function powSafeEqual(a, b) {
+  a = String(a || "");
+  b = String(b || "");
+  if (!a || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+const POW_TTL_MS = 300 * 1000;
+const POW_DIFFICULTY_DEFAULT = 144000;
+const POW_DIFFICULTY_MAX = 2000000;
+
+/** salt 里带元数据：<随机hex>.<expire_at>.<difficulty>；全部字段都进 HMAC 签名 */
+function powPackSalt(expireAt, difficulty) {
+  return powRandomHex(16) + "." + expireAt + "." + difficulty;
+}
+
+function powParseSalt(salt) {
+  const m = /^([0-9a-f]{16,64})\.(\d{10,16})\.(\d{1,7})$/.exec(salt);
+  if (!m) return null;
+  const expireAt = Number(m[2]);
+  const difficulty = Number(m[3]);
+  if (!Number.isSafeInteger(expireAt) || !Number.isFinite(difficulty)) return null;
+  if (difficulty <= 0 || difficulty > POW_DIFFICULTY_MAX) return null;
+  return { expireAt, difficulty };
+}
+
+async function powSign(challenge, salt, expireAt, difficulty, targetPath) {
+  return powHmacHex([challenge, salt, expireAt, difficulty, targetPath].join("|"));
+}
+
+const POW_MEM_USED = new Map();
+
+/** 返回 true = 首次使用；false = 已经用过（重放） */
+async function powMarkUsed(challenge, expireAt) {
+  const key = "powu:" + String(challenge).toLowerCase();
+  const keepUntil = Math.min(expireAt + 60 * 1000, Date.now() + 60 * 60 * 1000);
+
+  const store = getLimiterStore();
+  if (store) {
+    try {
+      const res = await store.setJSON(key, { exp: keepUntil }, { onlyIfNew: true });
+      if (res && res.modified === true) return true;
+      if (res && res.modified === false) return false;
+    } catch (e) {
+      // 存储不可用时退回内存
+    }
+  }
+
+  const now = Date.now();
+  if (POW_MEM_USED.size > 2000) {
+    for (const [k, exp] of POW_MEM_USED) {
+      if (exp <= now) POW_MEM_USED.delete(k);
+    }
+  }
+  if (POW_MEM_USED.has(key)) return false;
+  POW_MEM_USED.set(key, keepUntil);
+  return true;
+}
+
+function powError(detail) {
+  return new Response(JSON.stringify({
+    code: 40301,
+    msg: "INVALID_POW_RESPONSE",
+    error: {
+      code: 40301,
+      message: "INVALID_POW_RESPONSE",
+      type: "pow_error",
+      detail: detail || ""
+    }
+  }), {
+    status: 403,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...CORS_HEADERS
+    }
+  });
+}
+
+async function handleCreatePowChallenge(request) {
+  try {
+    let targetPath = "/api/v0/chat/completion";
+    try {
+      const body = await readBodyLimited(request);
+      if (body && body.tooLarge) return json({ code: 41300, msg: "POW_CHALLENGE_FAILED" }, 413);
+      if (body && body.text) {
+        const obj = JSON.parse(body.text);
+        if (obj && typeof obj.target_path === "string" && obj.target_path.trim()) {
+          targetPath = obj.target_path.trim().slice(0, 200);
+        }
+      }
+    } catch (e) {}
+
+    const difficulty = Math.min(
+      POW_DIFFICULTY_MAX,
+      Math.max(1, Math.floor(envNum("POW_DIFFICULTY", POW_DIFFICULTY_DEFAULT)))
+    );
+    const expireAt = Date.now() + POW_TTL_MS;
+    const salt = powPackSalt(expireAt, difficulty);
+    const answer = powRandomInt(difficulty);
+    const prefix = salt + "_" + expireAt + "_";
+    const challenge = powHex(deepseekHashV1(powTextEncoder.encode(prefix + answer)));
+    const signature = await powSign(challenge, salt, expireAt, difficulty, targetPath);
+
+    const ch = {
+      algorithm: "DeepSeekHashV1",
+      challenge,
+      salt,
+      difficulty,
+      expire_at: expireAt,
+      signature
+    };
+    return json({
+      code: 0,
+      msg: "",
+      data: { biz_code: 0, biz_msg: "", biz_data: { challenge: ch } }
+    });
+  } catch (e) {
+    return json({ code: 50000, msg: "POW_CHALLENGE_FAILED" }, 500);
+  }
+}
+
+async function verifyPow(request) {
+  const raw = request.headers.get("x-ds-pow-response") || "";
+  if (!raw) return powError("missing header");
+
+  let p = null;
+  try {
+    const bin = atob(raw.trim());
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    p = JSON.parse(new TextDecoder().decode(bytes));
+  } catch (e) {
+    return powError("bad payload");
+  }
+  if (!p || typeof p !== "object" || p.algorithm !== "DeepSeekHashV1") return powError("bad algorithm");
+
+  const challenge = String(p.challenge || "").toLowerCase();
+  const salt = String(p.salt || "");
+  const targetPath = String(p.target_path || "");
+  const signature = String(p.signature || "").toLowerCase();
+  const answer = Number(p.answer);
+
+  if (!/^[0-9a-f]{64}$/.test(challenge)) return powError("bad challenge");
+  if (!salt || salt.length > 200) return powError("bad salt");
+
+  const meta = powParseSalt(salt);
+  if (!meta) return powError("bad salt");
+  const expireAt = meta.expireAt;
+  const difficulty = meta.difficulty;
+
+  // 兼容把 difficulty / expire_at 也塞进应答体的客户端；没有就跳过
+  if (p.difficulty !== undefined && Number(p.difficulty) !== difficulty) return powError("difficulty mismatch");
+  if (p.expire_at !== undefined && Number(p.expire_at) !== expireAt) return powError("expire_at mismatch");
+
+  if (!Number.isSafeInteger(answer) || answer < 0 || answer >= difficulty) return powError("bad answer");
+
+  const now = Date.now();
+  if (expireAt <= now) return powError("expired");
+  if (expireAt > now + POW_TTL_MS + 5 * 60 * 1000) return powError("expire_at too far");
+
+  const expectSig = await powSign(challenge, salt, expireAt, difficulty, targetPath);
+  if (!powSafeEqual(expectSig, signature)) return powError("bad signature");
+
+  const prefix = salt + "_" + expireAt + "_";
+  const calc = powHex(deepseekHashV1(powTextEncoder.encode(prefix + answer)));
+  if (calc !== challenge) return powError("hash mismatch");
+
+  const fresh = await powMarkUsed(challenge, expireAt);
+  if (!fresh) return powError("replayed");
+
+  return null;
+}
+
 /* ===== 入口：网页随便进，接口有防护 ===== */
 
 export default async (request, context) => {
@@ -606,7 +957,7 @@ export default async (request, context) => {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  const isApi = url.pathname.startsWith("/v1/") || url.pathname === "/api/search" || url.pathname === "/api/read";
+  const isApi = url.pathname.startsWith("/v1/") || url.pathname === "/api/search" || url.pathname === "/api/read" || url.pathname === "/api/v0/chat/create_pow_challenge";
 
   if (!isApi) return context.next();
 
@@ -617,12 +968,27 @@ export default async (request, context) => {
     return handleRead(url);
   }
 
+  if (url.pathname === "/api/v0/chat/create_pow_challenge") {
+    if (!fromSitePage(request, url)) {
+      return json({ code: 40100, msg: "unauthorized" }, 401);
+    }
+    if (request.method !== "POST") {
+      return json({ code: 40500, msg: "METHOD_NOT_ALLOWED" }, 405);
+    }
+    return handleCreatePowChallenge(request);
+  }
+
   if (!fromSitePage(request, url)) {
     return json({ error: { message: "unauthorized", type: "auth_error" } }, 401);
   }
 
   const limited = await checkRateLimit(request);
   if (limited) return limited;
+
+  if (request.method === "POST" && url.pathname.startsWith("/v1/")) {
+    const powFail = await verifyPow(request);
+    if (powFail) return powFail;
+  }
 
   if (url.pathname === "/api/search") return handleSearch(url);
   return proxyV1(request, url);
