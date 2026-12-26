@@ -1,0 +1,1083 @@
+<!DOCTYPE html>
+<!-- saved from url=(0034)https://cdn.deepseek.co/chat-demo -->
+<html lang="zh-CN" style="color-scheme: light; background-color: rgb(255, 255, 255);"><head>
+<script>
+// 平滑 SSE 输出：只在检测到上游「攒包」时才启用打字机铺开，正常小包原样透传。
+// 会被注入到部署副本的 index.html（<head> 最前），在页面自带 shim 之前接管 fetch。
+
+(function () {
+  var BURST_MIN = 12;    // 单个 text_delta ≥ 8 字符 → 判定为攒包
+  var TICK_MS = 12;     // 铺开节奏
+  var DRAIN_TICKS = 6;  // 一个包约 6 个 tick 铺完
+
+  var encoder = new TextEncoder();
+
+  function isEventStream(res) {
+    try {
+      var ct = (res.headers.get("content-type") || "").toLowerCase();
+      return ct.indexOf("text/event-stream") >= 0;
+    } catch (e) { return false; }
+  }
+
+  function smooth(stream) {
+    var reader = stream.getReader();
+    var decoder = new TextDecoder();
+    var queue = [];
+    var timer = null;
+    var ctrl = null;
+    var smoothing = false;   // 只有出现过攒包才为 true
+
+    function send(type, payload) {
+      try {
+        ctrl.enqueue(encoder.encode("event: " + type + "\ndata: " + JSON.stringify(payload) + "\n\n"));
+      } catch (e) {}
+    }
+
+    function emitText(index, text) {
+      send("content_block_delta", {
+        type: "content_block_delta",
+        index: index,
+        delta: { type: "text_delta", text: text }
+      });
+    }
+
+    function flushAll() {
+      while (queue.length) {
+        var it = queue.shift();
+        emitText(it.index, it.text);
+      }
+    }
+
+    function tick() {
+      if (!queue.length) return;
+      var total = 0;
+      for (var i = 0; i < queue.length; i++) total += queue[i].text.length;
+      var take = Math.max(1, Math.ceil(total / DRAIN_TICKS));
+      while (take > 0 && queue.length) {
+        var it = queue[0];
+        var n = Math.min(take, it.text.length);
+        var part = it.text.slice(0, n);
+        it.text = it.text.slice(n);
+        if (!it.text) queue.shift();
+        emitText(it.index, part);
+        take -= n;
+      }
+    }
+
+    function handleEvent(raw) {
+      var data = "";
+      raw.split(/\r?\n/).forEach(function (line) {
+        if (line.indexOf("data:") === 0) data += line.slice(5).trim();
+      });
+      if (!data) return;
+
+      var j = null;
+      try { j = JSON.parse(data); } catch (e) {}
+      if (!j) return;
+
+      // 文本增量
+      if (j.type === "content_block_delta" && j.delta && j.delta.type === "text_delta" && typeof j.delta.text === "string") {
+        if (!smoothing && j.delta.text.length >= BURST_MIN) smoothing = true;
+        if (smoothing && j.delta.text) {
+          queue.push({ index: j.index, text: j.delta.text });
+          return;
+        }
+        flushAll();
+        send(j.type, j);
+        return;
+      }
+
+      // 其它事件：先把队列铺完，保持顺序
+      flushAll();
+      send(j.type || "message", j);
+    }
+
+    return new ReadableStream({
+      start: function (c) {
+        ctrl = c;
+        timer = setInterval(tick, TICK_MS);
+        (async function () {
+          var buffer = "";
+          try {
+            while (true) {
+              var r = await reader.read();
+              if (r.done) break;
+              buffer += decoder.decode(r.value, { stream: true });
+              var cut;
+              while ((cut = buffer.search(/\r?\n\r?\n/)) >= 0) {
+                var raw = buffer.slice(0, cut);
+                buffer = buffer.slice(cut).replace(/^\r?\n\r?\n/, "");
+                if (raw.trim()) handleEvent(raw);
+              }
+            }
+            if (buffer.trim()) handleEvent(buffer);
+          } catch (e) {
+          } finally {
+            flushAll();
+            clearInterval(timer);
+            try { ctrl.close(); } catch (e) {}
+          }
+        })();
+      },
+      cancel: function (reason) {
+        clearInterval(timer);
+        try { reader.cancel(reason); } catch (e) {}
+      }
+    });
+  }
+
+  var nativeFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    var isApi = url.indexOf("/v1/") >= 0;
+    if (!isApi) return nativeFetch(input, init);
+
+    return nativeFetch(input, init).then(function (res) {
+      if (!res || !isEventStream(res) || !res.body) return res;
+      try {
+        var headers = new Headers(res.headers);
+        headers.delete("content-length");
+        return new Response(smooth(res.body), {
+          status: res.status,
+          statusText: res.statusText,
+          headers: headers
+        });
+      } catch (e) {
+        return res;
+      }
+    });
+  };
+})();
+
+</script><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="rgb(255, 255, 255)"><title>DeepSeek 在线版</title><meta content="0.1.3" name="application-version"><script>
+
+/* ===== 本地版：所有请求走同源后端，前端不保存 API Key ===== */
+(function () {
+  var BASE_URL = "";
+  try { localStorage.setItem("chat-demo:api-key", "local"); } catch (e) {}
+
+  var _fetch = window.fetch.bind(window);
+
+  /* ===== 附件解析：PDF / DOCX 尽力提取正文（需要联网加载解析库） ===== */
+  var _scriptCache = {};
+  function loadScript(url) {
+    if (_scriptCache[url]) return _scriptCache[url];
+    _scriptCache[url] = new Promise(function (resolve, reject) {
+      var s = document.createElement("script");
+      s.src = url;
+      s.async = true;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error("load failed: " + url)); };
+      document.head.appendChild(s);
+    });
+    return _scriptCache[url];
+  }
+  function joinText(items) {
+    var out = [];
+    (items || []).forEach(function (it) {
+      if (it && typeof it.str === "string") out.push(it.str);
+      if (it && it.hasEOL) out.push("\n");
+    });
+    return out.join(" ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
+  }
+  async function extractPdf(blob) {
+    await loadScript("https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js");
+    var lib = window.pdfjsLib;
+    if (!lib) return null;
+    try {
+      lib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+    } catch (e) {}
+    var data = new Uint8Array(await blob.arrayBuffer());
+    var pdf = await lib.getDocument({ data: data }).promise;
+    var pages = [];
+    var count = Math.min(pdf.numPages || 0, 100);
+    for (var i = 1; i <= count; i++) {
+      var page = await pdf.getPage(i);
+      var content = await page.getTextContent();
+      pages.push(joinText(content.items));
+    }
+    return pages.join("\n\n");
+  }
+  async function extractDocx(blob) {
+    await loadScript("https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js");
+    if (!window.mammoth) return null;
+    var result = await window.mammoth.extractRawText({ arrayBuffer: await blob.arrayBuffer() });
+    return result && typeof result.value === "string" ? result.value : null;
+  }
+  window.__ginkaExtractFile = async function (f) {
+    try {
+      var name = String((f && f.name) || "").toLowerCase();
+      var type = String((f && f.blob && f.blob.type) || "");
+      if (/\.pdf$/.test(name) || type === "application/pdf") return await extractPdf(f.blob);
+      if (/\.docx$/.test(name) || type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return await extractDocx(f.blob);
+    } catch (e) {
+      return null;
+    }
+    return null;
+  };
+
+  function getHeader(headers, name) {
+    if (!headers) return "";
+    if (typeof headers.get === "function") return headers.get(name) || "";
+    var lower = name.toLowerCase();
+    for (var k in headers) {
+      if (Object.prototype.hasOwnProperty.call(headers, k) && k.toLowerCase() === lower) return headers[k];
+    }
+    return "";
+  }
+
+  function getApiKey(init) {
+    return "local";
+  }
+
+  /* ===== 联网搜索（客户端工具循环） ===== */
+  var __now = new Date();
+  var __today = __now.getFullYear() + "年" + (__now.getMonth() + 1) + "月" + __now.getDate() + "日";
+  var SEARCH_SYSTEM = [
+    "当前日期是 " + __today + "。搜索时请使用正确的年份，不要假设过时的日期。",
+    "请始终用中文思考和回答。",
+    "你可以调用 web_search 工具联网搜索。",
+    "当用户的问题涉及实时信息、新闻、天气、股价、赛事、近期事件、人物近况、价格、政策，或者你不确定的事实时，请先调用 web_search，再根据搜索结果回答。",
+    "普通闲聊、写作、翻译、代码、数学等不需要联网的问题不要调用。",
+    "搜索后请综合结果回答，尽量标注来源链接；如果搜索结果为空或互相矛盾，要如实说明，不要编造。",
+    "你还可以调用 read_url 打开某个网页并读取它的正文。当搜索结果摘要不够、需要核实页面具体内容时，请调用 read_url。一次最多浏览 3 个页面。"
+  ].join("\n");
+
+  var READ_URL_TOOL_ANTHROPIC = {
+    name: "read_url",
+    description: "打开一个网页并读取它的正文内容。需要核实页面细节、或搜索结果摘要不够时使用。",
+    input_schema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "要打开的网页链接，必须是 http/https" }
+      },
+      required: ["url"]
+    }
+  };
+
+  var WEB_SEARCH_TOOL = {
+    type: "function",
+    function: {
+      name: "web_search",
+      description: "联网搜索网页，获取实时信息和新闻。需要最新信息或不确定的事实时调用。",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "搜索关键词，尽量具体" }
+        },
+        required: ["query"]
+      }
+    }
+  };
+
+  var WEB_SEARCH_TOOL_ANTHROPIC = {
+    name: "web_search",
+    description: "联网搜索网页，获取实时信息和新闻。需要最新信息或不确定的事实时调用。",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "搜索关键词，尽量具体" }
+      },
+      required: ["query"]
+    }
+  };
+
+  function decodeXml(s) {
+    return String(s || "")
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&nbsp;/g, " ")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&#(\d+);/g, function (m, n) { try { return String.fromCharCode(Number(n)); } catch (e) { return m; } })
+      .replace(/&amp;/g, "&")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function pickTag(block, tag) {
+    var r = new RegExp("<" + tag + ">([\\s\\S]*?)<\\/" + tag + ">");
+    var m = r.exec(block);
+    return m ? decodeXml(m[1]) : "";
+  }
+
+  function parseRss(xml) {
+    var out = [];
+    var re = /<item>([\s\S]*?)<\/item>/g;
+    var m;
+    while ((m = re.exec(xml))) {
+      var title = pickTag(m[1], "title");
+      var url = pickTag(m[1], "link");
+      var snippet = pickTag(m[1], "description");
+      if (title && url) out.push({ title: title, url: url, snippet: snippet, date: pickTag(m[1], "pubDate") });
+    }
+    return out;
+  }
+
+  function normalizeResults(list, urlKey, titleKey, snippetKey, dateKey) {
+    var out = [];
+    (Array.isArray(list) ? list : []).forEach(function (x) {
+      if (!x) return;
+      var url = x[urlKey] || x.url || x.link || "";
+      var title = x[titleKey] || x.title || "";
+      var snippet = x[snippetKey] || x.snippet || x.description || x.content || "";
+      var date = dateKey ? (x[dateKey] || "") : (x.published || x.published_at || x.date || "");
+      if (!url || !title) return;
+      out.push({
+        title: String(title).slice(0, 200),
+        url: String(url),
+        snippet: String(snippet).replace(/\s+/g, " ").slice(0, 500),
+        date: String(date || "").slice(0, 60)
+      });
+    });
+    return out;
+  }
+
+  function fetchWithTimeout(url, options, ms) {
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ms || 20000);
+    var opts = options || {};
+    opts.signal = ctrl.signal;
+    return _fetch(url, opts).finally(function () { clearTimeout(timer); });
+  }
+
+  async function fetchText(url, ms) {
+    var res = await fetchWithTimeout(url, { method: "GET", headers: { "Accept": "application/json, text/plain, */*" } }, ms);
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return await res.text();
+  }
+
+  async function fetchJSON(url, ms) {
+    return JSON.parse(await fetchText(url, ms));
+  }
+
+  async function webSearch(q) {
+    try {
+      var res = await fetchWithTimeout("/api/search?q=" + encodeURIComponent(q), { method: "GET" }, 25000);
+      if (!res.ok) return [];
+      var j = await res.json();
+      return Array.isArray(j && j.results) ? j.results.slice(0, 6) : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function formatResults(q, results) {
+    if (!results || !results.length) {
+      return "搜索“" + q + "”没有找到结果。请根据已有知识回答，并说明未能联网核实。";
+    }
+    var lines = ["搜索“" + q + "”的结果："];
+    for (var i = 0; i < results.length; i++) {
+      var r = results[i];
+      lines.push(
+        (i + 1) + ". " + r.title + "\n" +
+        r.url + (r.date ? "\n时间：" + r.date : "") + "\n" +
+        (r.snippet || "").slice(0, 300)
+      );
+    }
+    return lines.join("\n\n").slice(0, 5000);
+  }
+
+  function withSources(content, found) {
+    var urls = [];
+    (found || []).forEach(function (item) {
+      (item.results || []).forEach(function (r) {
+        if (r && r.url && urls.indexOf(r.url) < 0) urls.push(r.url);
+      });
+    });
+    if (!urls.length) return content;
+    if (/https?:\/\//.test(content)) return content;
+    var out = String(content || "").replace(/\s+$/, "");
+    out += "\n\n参考来源：";
+    urls.slice(0, 3).forEach(function (u, i) { out += "\n" + (i + 1) + ". " + u; });
+    return out;
+  }
+
+  function parseToolQuery(call) {
+    var args = {};
+    try { args = JSON.parse((call && call.function && call.function.arguments) || "{}"); } catch (e) {}
+    var q = args.query || args.q || args.keyword || "";
+    return String(q || "").slice(0, 200);
+  }
+
+  function toChatMessages(messages) {
+    var out = [];
+    (messages || []).forEach(function (m) {
+      if (!m) return;
+      var role = m.role === "assistant" ? "assistant" : "user";
+      var parts = [];
+      function addText(text) {
+        if (typeof text === "string" && text.length > 0) parts.push(text);
+      }
+      if (typeof m.content === "string") {
+        addText(m.content);
+      } else if (Array.isArray(m.content)) {
+        m.content.forEach(function (c) {
+          if (!c || typeof c !== "object") return;
+          if (c.type === "text") {
+            addText(c.text);
+          } else if (c.type === "image" && c.source && c.source.type === "base64" && c.source.data) {
+            parts.push({
+              type: "image_url",
+              image_url: { url: "data:" + (c.source.media_type || "image/png") + ";base64," + c.source.data }
+            });
+          }
+        });
+      }
+      if (!parts.length) return;
+      if (parts.length === 1 && typeof parts[0] === "string") {
+        out.push({ role: role, content: parts[0] });
+      } else {
+        out.push({
+          role: role,
+          content: parts.map(function (p) { return typeof p === "string" ? { type: "text", text: p } : p; })
+        });
+      }
+    });
+    return out;
+  }
+
+  function extractSystem(body) {
+    if (typeof body.system === "string") return body.system;
+    if (Array.isArray(body.system)) {
+      return body.system.map(function (b) { return b && typeof b.text === "string" ? b.text : ""; }).join("\n").trim();
+    }
+    return "";
+  }
+
+  function sseEvent(name, data) {
+    return "event: " + name + "\ndata: " + JSON.stringify(data) + "\n\n";
+  }
+
+  function newToolId() {
+    return "srvtoolu_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function siteOf(url) {
+    try { return new URL(url).hostname.replace(/^www\./, ""); } catch (e) { return ""; }
+  }
+
+  function toSearchResult(r) {
+    var host = siteOf(r.url);
+    return {
+      type: "web_search_result",
+      url: r.url,
+      title: r.title,
+      snippet: r.snippet || "",
+      site_name: host,
+      site_icon: host ? "https://favicon.cccyun.cc/" + encodeURIComponent(host) : "",
+      page_age: r.date || ""
+    };
+  }
+
+  function sourcesSuffix(found) {
+    var urls = [];
+    (found || []).forEach(function (item) {
+      (item.results || []).forEach(function (r) {
+        if (r && r.url && urls.indexOf(r.url) < 0) urls.push(r.url);
+      });
+    });
+    if (!urls.length) return "";
+    var out = "\n\n参考来源：";
+    urls.slice(0, 3).forEach(function (u, i) { out += "\n" + (i + 1) + ". " + u; });
+    return out;
+  }
+
+  function toAnthropicMessages(messages) {
+    var out = [];
+    (messages || []).forEach(function (m) {
+      if (!m) return;
+      var role = m.role === "assistant" ? "assistant" : "user";
+      var content = m.content;
+      if (typeof content === "string") {
+        if (content) out.push({ role: role, content: content });
+      } else if (Array.isArray(content)) {
+        var parts = [];
+        content.forEach(function (c) {
+          if (!c || typeof c !== "object") return;
+          if (c.type === "text" && typeof c.text === "string" && c.text) {
+            parts.push({ type: "text", text: c.text });
+          } else if (c.type === "image" && c.source) {
+            parts.push(c);
+          }
+        });
+        if (parts.length) out.push({ role: role, content: parts });
+      }
+    });
+    return out;
+  }
+
+  function messageText(m) {
+    if (!m) return "";
+    if (typeof m.content === "string") return m.content;
+    if (Array.isArray(m.content)) {
+      return m.content.map(function (c) {
+        return c && c.type === "text" && typeof c.text === "string" ? c.text : "";
+      }).join(" ");
+    }
+    return "";
+  }
+
+  async function streamAnthropic(payload, init, handlers) {
+    var res = await _fetch(BASE_URL + "/v1/messages", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "x-api-key": getApiKey(init),
+        "anthropic-version": "2023-06-01"
+      },
+      body: JSON.stringify(payload),
+      signal: init.signal
+    });
+    if (!res.ok) {
+      var errText = await res.text().catch(function () { return ""; });
+      var errMsg = "联网请求失败";
+      try {
+        var ej = JSON.parse(errText);
+        if (ej && ej.error && ej.error.message) errMsg = ej.error.message;
+      } catch (e) {}
+      throw new Error(errMsg);
+    }
+    if (!res.body) throw new Error("响应为空");
+
+    var reader = res.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = "";
+    var state = { usage: null, text: "", thinking: "", toolCalls: [], skipped: {} };
+
+    function toolAt(index) {
+      for (var i = 0; i < state.toolCalls.length; i++) {
+        if (state.toolCalls[i].index === index) return state.toolCalls[i];
+      }
+      return null;
+    }
+
+    while (true) {
+      var r = await reader.read();
+      if (r.done) break;
+      buffer += decoder.decode(r.value, { stream: true });
+      var m;
+      while ((m = buffer.match(/\r?\n\r?\n/))) {
+        var raw = buffer.slice(0, m.index);
+        buffer = buffer.slice(m.index + m[0].length);
+        var data = "";
+        raw.split(/\r?\n/).forEach(function (line) {
+          if (line.indexOf("data:") === 0) data += line.slice(5).trim();
+        });
+        if (!data) continue;
+        var j;
+        try { j = JSON.parse(data); } catch (e) { continue; }
+
+        if (j.type === "message_start") {
+          if (j.message && j.message.usage) state.usage = j.message.usage;
+          continue;
+        }
+        if (j.type === "content_block_start") {
+          var cb = j.content_block || {};
+          if (cb.type === "tool_use") {
+            state.toolCalls.push({ index: j.index, id: cb.id, name: cb.name, input: cb.input || {}, json: "" });
+          } else if (cb.type === "thinking" && !handlers.showThinking) {
+            state.skipped[j.index] = true;
+          } else {
+            handlers.start(j.index, cb);
+          }
+          continue;
+        }
+        if (j.type === "content_block_delta") {
+          var d = j.delta || {};
+          if (d.type === "input_json_delta") {
+            var tc = toolAt(j.index);
+            if (tc) tc.json += d.partial_json || "";
+          } else if (!state.skipped[j.index]) {
+            if (d.type === "text_delta") state.text += d.text || "";
+            if (d.type === "thinking_delta") state.thinking += d.thinking || "";
+            handlers.delta(j.index, d);
+          }
+          continue;
+        }
+        if (j.type === "content_block_stop") {
+          var tc2 = toolAt(j.index);
+          if (tc2) {
+            if (tc2.json) {
+              try { tc2.input = JSON.parse(tc2.json); } catch (e) {}
+            }
+          } else if (!state.skipped[j.index]) {
+            handlers.stop(j.index);
+          }
+          continue;
+        }
+        if (j.type === "message_delta") {
+          if (j.usage) state.usage = j.usage;
+          continue;
+        }
+        if (j.type === "message_stop") continue;
+        if (j.type === "error") {
+          throw new Error((j.error && j.error.message) || "联网请求失败");
+        }
+      }
+    }
+    return state;
+  }
+
+  function fallbackTitle(text) {
+    var t = String(text || "")
+      .replace(/\s+/g, " ")
+      .replace(/[。！？!?，,、；;：:""''《》【】\[\]()（）]/g, "")
+      .trim();
+    return t.slice(0, 18) || "新对话";
+  }
+
+  async function generateTitle(question, model, apiKey) {
+    try {
+      var res = await _fetch(BASE_URL + "/v1/messages", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-api-key": apiKey,
+          "anthropic-version": "2023-06-01"
+        },
+        body: JSON.stringify({
+          model: model,
+          max_tokens: 128,
+          system: "你是标题生成器。根据用户的问题生成一个简短的中文标题，不超过12个字，不要引号、不要标点、不要解释，只输出标题本身。",
+          messages: [{ role: "user", content: String(question || "").slice(0, 500) }],
+          thinking: { type: "disabled" }
+        })
+      });
+      if (!res.ok) return fallbackTitle(question);
+      var j = await res.json();
+      var t = j && j.content && j.content[0] && j.content[0].text;
+      t = String(t || "").replace(/["'“”‘’《》【】\n\r]/g, "").replace(/[。！？!?，,、；;：:]/g, "").trim();
+      return t.slice(0, 18) || fallbackTitle(question);
+    } catch (e) {
+      return fallbackTitle(question);
+    }
+  }
+
+  async function runSearchAgent(body, init, emit) {
+    var model = body.model || "deepseek-v4.1-flash-1214";
+    var showThinking = !!(body.thinking && body.thinking.type === "enabled");
+    var system = extractSystem(body);
+    var messages = toAnthropicMessages(body.messages);
+    var apiKey = getApiKey(init);
+    var found = [];
+    var searchCache = {};
+    var searchCount = 0;
+    var fetchCount = 0;
+    var pages = [];
+    var displayIndex = 100000;
+    var rounds = 0;
+    var titlePromise = null;
+
+    var firstUser = "";
+    (body.messages || []).forEach(function (m) {
+      if (!firstUser && m && m.role === "user") firstUser = messageText(m);
+    });
+    if (body.title && body.title.enabled) {
+      titlePromise = generateTitle(firstUser, model, apiKey);
+    }
+
+    function emitSearchUse(id, q) {
+      var idx = displayIndex++;
+      emit("content_block_start", {
+        type: "content_block_start",
+        index: idx,
+        content_block: {
+          type: "server_tool_use",
+          id: id,
+          name: "deepseek_web_search",
+          input: { action: "search", queries: [q] },
+          kind: "deep_search"
+        }
+      });
+      emit("content_block_stop", { type: "content_block_stop", index: idx });
+    }
+
+    function emitSearchResult(id, results) {
+      var idx = displayIndex++;
+      emit("content_block_start", {
+        type: "content_block_start",
+        index: idx,
+        content_block: {
+          type: "web_search_tool_result",
+          tool_use_id: id,
+          kind: "deep_search",
+          content: (results || []).map(toSearchResult)
+        }
+      });
+      emit("content_block_stop", { type: "content_block_stop", index: idx });
+    }
+
+    function emitFetchUse(id, u) {
+      var idx = displayIndex++;
+      emit("content_block_start", {
+        type: "content_block_start",
+        index: idx,
+        content_block: {
+          type: "server_tool_use",
+          id: id,
+          name: "deepseek_web_search",
+          input: { action: "open_page", url: u },
+          kind: "deep_search"
+        }
+      });
+      emit("content_block_stop", { type: "content_block_stop", index: idx });
+    }
+
+    function emitFetchResult(id, page) {
+      var idx = displayIndex++;
+      var content;
+      if (page && page.url) {
+        content = {
+          type: "web_fetch_result",
+          url: page.url,
+          content: { title: page.title || page.url, published_at: page.published_at || "" },
+          retrieved_at: new Date().toISOString()
+        };
+      } else {
+        content = { type: "web_fetch_tool_result_error", error_code: "unavailable" };
+      }
+      emit("content_block_start", {
+        type: "content_block_start",
+        index: idx,
+        content_block: {
+          type: "web_fetch_tool_result",
+          tool_use_id: id,
+          kind: "deep_search",
+          content: content
+        }
+      });
+      emit("content_block_stop", { type: "content_block_stop", index: idx });
+    }
+
+    function emitText(text) {
+      if (!text) return;
+      var idx = displayIndex++;
+      emit("content_block_start", {
+        type: "content_block_start",
+        index: idx,
+        content_block: { type: "text", text: "", citations: [] }
+      });
+      emit("content_block_delta", {
+        type: "content_block_delta",
+        index: idx,
+        delta: { type: "text_delta", text: text }
+      });
+      emit("content_block_stop", { type: "content_block_stop", index: idx });
+    }
+
+    while (rounds < 4) {
+      rounds += 1;
+      var allowTools = true;
+      var isFinalRound = rounds >= 4;
+      var payload = {
+        model: model,
+        max_tokens: body.max_tokens || 8192,
+        system: (system ? system + "\n\n" : "") + SEARCH_SYSTEM +
+          (isFinalRound ? "\n\n这是最后一轮，请直接给出最终回答，不要再调用任何工具。" : ""),
+        messages: messages,
+        thinking: body.thinking || { type: "disabled" },
+        stream: true
+      };
+      if (allowTools) payload.tools = [WEB_SEARCH_TOOL_ANTHROPIC, READ_URL_TOOL_ANTHROPIC];
+
+      var roundMap = {};
+      var dsmlCut = false;
+      var round = await streamAnthropic(payload, init, {
+        showThinking: showThinking,
+        start: function (index, block) {
+          var di = displayIndex++;
+          roundMap[index] = di;
+          emit("content_block_start", { type: "content_block_start", index: di, content_block: block });
+        },
+        delta: function (index, delta) {
+          var di = roundMap[index];
+          if (di === undefined) return;
+          if (delta && delta.type === "text_delta" && typeof delta.text === "string") {
+            if (dsmlCut) return;
+            var cutAt = delta.text.search(/<[|\uFF5C]/);
+            if (cutAt >= 0) {
+              dsmlCut = true;
+              var keep = delta.text.slice(0, cutAt);
+              if (!keep) return;
+              delta = { type: "text_delta", text: keep };
+            }
+          }
+          emit("content_block_delta", { type: "content_block_delta", index: di, delta: delta });
+        },
+        stop: function (index) {
+          var di = roundMap[index];
+          if (di === undefined) return;
+          emit("content_block_stop", { type: "content_block_stop", index: di });
+          delete roundMap[index];
+        }
+      });
+
+      if (round.toolCalls.length) {
+        var assistantContent = [];
+        var toolResults = [];
+        for (var i = 0; i < round.toolCalls.length; i++) {
+          var tc = round.toolCalls[i];
+          if (tc.name === "read_url") {
+            var u = String((tc.input && tc.input.url) || "").slice(0, 2000);
+            assistantContent.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input });
+            var sid = newToolId();
+            emitFetchUse(sid, u);
+            if (!u || fetchCount >= 3) {
+              toolResults.push({ type: "tool_result", tool_use_id: tc.id, content: u ? "已达到本次浏览上限，请根据已有信息回答。" : "链接为空。" });
+              emitFetchResult(sid, null);
+              continue;
+            }
+            fetchCount += 1;
+            var page = null;
+            try {
+              var rr = await fetchWithTimeout("/api/read?url=" + encodeURIComponent(u), { method: "GET" }, 30000);
+              if (rr.ok) page = await rr.json();
+            } catch (e) {}
+            emitFetchResult(sid, page);
+            if (page && page.text) {
+              pages.push({ url: page.url, title: page.title });
+              toolResults.push({
+                type: "tool_result",
+                tool_use_id: tc.id,
+                content: "网页：" + page.url + "\n标题：" + (page.title || "") + "\n\n" + String(page.text).slice(0, 6000)
+              });
+            } else {
+              toolResults.push({ type: "tool_result", tool_use_id: tc.id, content: "打开页面失败或没有读到正文。" });
+            }
+            continue;
+          }
+          var q = tc.input && (tc.input.query || tc.input.q || tc.input.keyword);
+          q = String(q || "").slice(0, 200);
+          assistantContent.push({ type: "tool_use", id: tc.id, name: tc.name, input: tc.input });
+          if (!q) {
+            toolResults.push({ type: "tool_result", tool_use_id: tc.id, content: "搜索关键词为空。" });
+            continue;
+          }
+          var id = newToolId();
+          emitSearchUse(id, q);
+          if (searchCount >= 3) {
+            toolResults.push({ type: "tool_result", tool_use_id: tc.id, content: "已达到本次搜索次数上限，请直接根据已有结果回答。" });
+            emitSearchResult(id, []);
+            continue;
+          }
+          var key = q.toLowerCase();
+          var results;
+          if (searchCache[key]) {
+            results = searchCache[key];
+          } else {
+            searchCount += 1;
+            results = await webSearch(q);
+            searchCache[key] = results;
+          }
+          found.push({ query: q, results: results });
+          emitSearchResult(id, results);
+          toolResults.push({ type: "tool_result", tool_use_id: tc.id, content: formatResults(q, results) });
+        }
+        messages.push({ role: "assistant", content: assistantContent });
+        messages.push({ role: "user", content: toolResults });
+        continue;
+      }
+
+      if (!String(round.text || "").trim()) {
+        emitText("抱歉，这次没有生成有效回答。");
+      } else if (found.length && !/https?:\/\//.test(round.text)) {
+        var suffix = sourcesSuffix(found);
+        if (suffix) emitText(suffix);
+      }
+
+      var title = "";
+      if (titlePromise) {
+        try { title = await titlePromise; } catch (e) { title = fallbackTitle(firstUser); }
+      }
+      return { usage: round.usage || {}, title: title };
+    }
+
+    emitText("搜索了几轮还是没有找到足够的信息，请换个问法，或者把相关链接/资料发给我。");
+
+    var fallbackTitleText = "";
+    if (titlePromise) {
+      try { fallbackTitleText = await titlePromise; } catch (e) { fallbackTitleText = fallbackTitle(firstUser); }
+    }
+    return { usage: {}, title: fallbackTitleText };
+  }
+
+  function searchViaChat(body, init) {
+    var encoder = new TextEncoder();
+    var model = body.model || "deepseek-v4.1-flash-1214";
+    var stream = new ReadableStream({
+      start: function (controller) {
+        function emit(name, data) {
+          try {
+            controller.enqueue(encoder.encode(sseEvent(name, data)));
+          } catch (e) {}
+        }
+        emit("message_start", {
+          type: "message_start",
+          message: {
+            id: "msg_" + Date.now(),
+            type: "message",
+            role: "assistant",
+            model: model,
+            content: [],
+            usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 }
+          }
+        });
+        runSearchAgent(body, init, emit).then(function (r) {
+          var u = (r && r.usage) || {};
+          var delta = { stop_reason: "end_turn", stop_sequence: null };
+          if (r && r.title) delta.title = r.title;
+          emit("message_delta", {
+            type: "message_delta",
+            delta: delta,
+            usage: {
+              input_tokens: u.input_tokens || 0,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+              output_tokens: u.output_tokens || 0
+            }
+          });
+          emit("message_stop", { type: "message_stop" });
+          try { controller.close(); } catch (e) {}
+        }).catch(function (e) {
+          emit("error", {
+            type: "error",
+            error: { type: "api_error", message: String((e && e.message) || e) }
+          });
+          try { controller.close(); } catch (err) {}
+        });
+      }
+    });
+    return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  }
+
+  function firstUserText(body) {
+    var text = "";
+    (body.messages || []).forEach(function (m) {
+      if (!text && m && m.role === "user") text = messageText(m);
+    });
+    return text;
+  }
+
+  function proxyWithTitle(body, init) {
+    var encoder = new TextEncoder();
+    var model = body.model || "deepseek-v4.1-flash-1214";
+    var apiKey = getApiKey(init);
+    var thinkingOn = !!(body.thinking && body.thinking.type === "enabled");
+    var titlePromise = generateTitle(firstUserText(body), model, apiKey);
+
+    var stream = new ReadableStream({
+      start: function (controller) {
+        _fetch(BASE_URL + "/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "x-api-key": apiKey,
+            "anthropic-version": "2023-06-01"
+          },
+          body: JSON.stringify(body),
+          signal: init.signal
+        }).then(async function (res) {
+          if (!res.ok || !res.body) {
+            var txt = await res.text().catch(function () { return ""; });
+            if (txt) controller.enqueue(encoder.encode(txt));
+            controller.close();
+            return;
+          }
+          var reader = res.body.getReader();
+          var decoder = new TextDecoder();
+          var buffer = "";
+          var usage = null;
+          var hadError = false;
+          var skipped = {};
+
+          while (true) {
+            var r = await reader.read();
+            if (r.done) break;
+            buffer += decoder.decode(r.value, { stream: true });
+            var m;
+            while ((m = buffer.match(/\r?\n\r?\n/))) {
+              var raw = buffer.slice(0, m.index);
+              buffer = buffer.slice(m.index + m[0].length);
+              if (!raw.trim()) continue;
+              var data = "";
+              raw.split(/\r?\n/).forEach(function (line) {
+                if (line.indexOf("data:") === 0) data += line.slice(5).trim();
+              });
+              var j = null;
+              try { j = data ? JSON.parse(data) : null; } catch (e) {}
+              if (j) {
+                if (j.type === "message_delta" && j.usage) usage = j.usage;
+                if (j.type === "message_stop") continue;
+                if (j.type === "error") hadError = true;
+                if (!thinkingOn) {
+                  if (j.type === "content_block_start" && j.content_block && j.content_block.type === "thinking") {
+                    skipped[j.index] = true;
+                    continue;
+                  }
+                  if (skipped[j.index] && (j.type === "content_block_delta" || j.type === "content_block_stop")) {
+                    if (j.type === "content_block_stop") delete skipped[j.index];
+                    continue;
+                  }
+                }
+              }
+              controller.enqueue(encoder.encode(raw + "\n\n"));
+            }
+          }
+
+          if (!hadError) {
+            var title = "";
+            try { title = await titlePromise; } catch (e) { title = fallbackTitle(firstUserText(body)); }
+            if (title) {
+              var u = usage || {};
+              controller.enqueue(encoder.encode(sseEvent("message_delta", {
+                type: "message_delta",
+                delta: { stop_reason: "end_turn", stop_sequence: null, title: title },
+                usage: {
+                  input_tokens: u.input_tokens || 0,
+                  cache_creation_input_tokens: u.cache_creation_input_tokens || 0,
+                  cache_read_input_tokens: u.cache_read_input_tokens || 0,
+                  output_tokens: u.output_tokens || 0
+                }
+              })));
+            }
+          }
+          controller.enqueue(encoder.encode(sseEvent("message_stop", { type: "message_stop" })));
+          controller.close();
+        }).catch(function (e) {
+          try { controller.error(e); } catch (err) {}
+        });
+      }
+    });
+    return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+  }
+
+  window.fetch = function (input, init) {
+    var url = typeof input === "string" ? input : (input && input.url) || "";
+    if (/\/models$/.test(url) && url.indexOf(BASE_URL) === 0) {
+      return _fetch(BASE_URL + "/v1/models", init);
+    }
+    if (init && init.method === "POST" && /\/v1\/messages$/.test(url) && init.body) {
+      try {
+        var body = JSON.parse(init.body);
+        if (Array.isArray(body.tools) && body.tools.some(function (t) {
+          return t && t.name === "deepseek_web_search";
+        })) {
+          return searchViaChat(body, init);
+        }
+        if (body.title && body.title.enabled) {
+          return proxyWithTitle(body, init);
+        }
+      } catch (e) {}
+    }
+    return _fetch(input, init);
+  };
+
+})();
+</script>
+<script defer src="./assets/main.4fc5bb07.js"></script><link href="./assets/main.27198ffe.css" rel="stylesheet"><link data-rspack="chat-demo:chunk-4959" rel="stylesheet" href="./assets/4959.1382f613.css"></head><body class="light"><div id="root"><div class="frame-_9fdf5"><div class="sider-ac14ac"><div class="top-ac14ac"><div class="appName-ac14ac">API 使用 demo</div><span class="trigger-_94788"><button type="button" class="button-_7c3cd m-_7c3cd tertiary-_7c3cd" aria-label="收起边栏"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" d="M9.67272 0.522841C10.8339 0.522841 11.76 0.522714 12.4963 0.602493C13.2453 0.683657 13.8789 0.854248 14.4264 1.25197C14.7504 1.48739 15.0355 1.77247 15.2709 2.0965C15.6686 2.64394 15.8392 3.27758 15.9204 4.02655C16.0002 4.7629 16 5.68895 16 6.85014V9.14986C16 10.3111 16.0002 11.2371 15.9204 11.9735C15.8392 12.7224 15.6686 13.3561 15.2709 13.9035C15.0355 14.2275 14.7504 14.5126 14.4264 14.748C13.8789 15.1458 13.2453 15.3163 12.4963 15.3975C11.76 15.4773 10.8339 15.4772 9.67272 15.4772H6.3273C5.16611 15.4772 4.24006 15.4773 3.50371 15.3975C2.75474 15.3163 2.1211 15.1458 1.57366 14.748C1.24963 14.5126 0.964549 14.2275 0.729131 13.9035C0.331407 13.3561 0.160817 12.7224 0.0796529 11.9735C-0.000126137 11.2371 1.25338e-09 10.3111 1.25338e-09 9.14986V6.85014C1.25329e-09 5.68895 -0.000126137 4.7629 0.0796529 4.02655C0.160817 3.27758 0.331407 2.64394 0.729131 2.0965C0.964549 1.77247 1.24963 1.48739 1.57366 1.25197C2.1211 0.854248 2.75474 0.683657 3.50371 0.602493C4.24006 0.522714 5.16611 0.522841 6.3273 0.522841H9.67272ZM5.54303 1.88715V14.1118C5.78636 14.1128 6.04709 14.1169 6.3273 14.1169H9.67272C10.8639 14.1169 11.7032 14.1164 12.3493 14.0465C12.9824 13.9779 13.3497 13.8494 13.6268 13.6482C13.8354 13.4966 14.0195 13.3125 14.1711 13.1039C14.3723 12.8268 14.5007 12.4595 14.5693 11.8264C14.6393 11.1803 14.6398 10.341 14.6398 9.14986V6.85014C14.6398 5.65896 14.6393 4.81967 14.5693 4.1736C14.5007 3.54048 14.3723 3.17318 14.1711 2.89609C14.0195 2.68747 13.8354 2.50337 13.6268 2.35179C13.3497 2.1506 12.9824 2.02212 12.3493 1.95353C11.7032 1.88358 10.8639 1.88307 9.67272 1.88307H6.3273C6.04709 1.88307 5.78636 1.8862 5.54303 1.88715ZM4.1828 1.91166C3.99125 1.9216 3.8148 1.93577 3.65076 1.95353C3.01764 2.02212 2.65034 2.1506 2.37325 2.35179C2.16463 2.50337 1.98052 2.68747 1.82895 2.89609C1.62776 3.17318 1.49928 3.54048 1.43069 4.1736C1.36074 4.81967 1.36023 5.65896 1.36023 6.85014V9.14986C1.36023 10.341 1.36074 11.1803 1.43069 11.8264C1.49928 12.4595 1.62776 12.8268 1.82895 13.1039C1.98052 13.3125 2.16463 13.4966 2.37325 13.6482C2.65034 13.8494 3.01764 13.9779 3.65076 14.0465C3.81478 14.0642 3.99127 14.0774 4.1828 14.0873V1.91166Z" fill="currentColor"></path></svg></button></span></div><button type="button" class="newChat-ac14ac"><span class="newChatIcon-ac14ac"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 0.599609C3.91309 0.599609 0.599609 3.91309 0.599609 8C0.599609 9.13376 0.855461 10.2098 1.3125 11.1719L1.5918 11.7588L2.76562 11.2012L2.48633 10.6143C2.11034 9.82278 1.90039 8.93675 1.90039 8C1.90039 4.63106 4.63106 1.90039 8 1.90039C11.3689 1.90039 14.0996 4.63106 14.0996 8C14.0996 11.3689 11.3689 14.0996 8 14.0996C7.31041 14.0996 6.80528 14.0514 6.35742 13.9277C5.91623 13.8059 5.49768 13.6021 4.99707 13.2529C4.26492 12.7422 3.21611 12.5616 2.35156 13.1074L2.33789 13.1162L2.32422 13.126L1.58789 13.6436L2.01953 14.9297L3.0459 14.207C3.36351 14.0065 3.83838 14.0294 4.25293 14.3184C4.84547 14.7317 5.39743 15.011 6.01172 15.1807C6.61947 15.3485 7.25549 15.4004 8 15.4004C12.0869 15.4004 15.4004 12.0869 15.4004 8C15.4004 3.91309 12.0869 0.599609 8 0.599609ZM7.34473 4.93945V7.34961H4.93945V8.65039H7.34473V11.0605H8.64551V8.65039H11.0605V7.34961H8.64551V4.93945H7.34473Z" fill="currentColor"></path></svg></span>开启新对话</button><div class="listWrap-ac14ac"><div class="list-ac14ac"></div></div><div class="bottom-ac14ac"><button type="button" class="settings-ac14ac"><span class="settingsIcon-ac14ac"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14.0861 5.51366C13.8717 5.0575 13.588 4.58542 13.2889 4.18108C13.208 4.07172 13.1596 4.04373 13.0243 4.03054C12.4277 3.97255 11.8245 4.05527 11.2269 3.9972C10.7224 3.94816 10.3133 3.71661 10.0115 3.30919C9.66986 2.84777 9.43973 2.31343 9.09824 1.85234C9.01771 1.74365 8.96805 1.71589 8.83354 1.70282C8.29432 1.65044 7.70402 1.65061 7.16656 1.70282C7.03205 1.71589 6.98239 1.74365 6.90186 1.85234C6.56067 2.31303 6.33025 2.84774 5.98855 3.30919C5.68681 3.71661 5.27774 3.94816 4.77317 3.9972C4.17564 4.05527 3.57239 3.97255 2.97585 4.03054C2.84046 4.04373 2.79208 4.07172 2.71115 4.18108C2.41212 4.58542 2.12835 5.0575 1.91403 5.51366C1.85299 5.64359 1.85286 5.7018 1.91403 5.8319C2.14865 6.33077 2.49748 6.76892 2.73237 7.26854C2.9594 7.7515 2.96041 8.24717 2.73338 8.73044C2.49837 9.23061 2.14891 9.66837 1.91403 10.1681C1.85291 10.2982 1.85299 10.3564 1.91403 10.4863C2.12856 10.9429 2.41185 11.4142 2.71115 11.8189C2.79208 11.9283 2.84046 11.9563 2.97585 11.9694C3.57239 12.0274 4.17564 11.9447 4.77317 12.0028C5.27774 12.0518 5.68681 12.2834 5.98855 12.6908C6.33024 13.1522 6.56037 13.6866 6.90186 14.1476C6.98239 14.2563 7.03205 14.2841 7.16656 14.2972C7.70402 14.3494 8.29432 14.3495 8.83354 14.2972C8.96805 14.2841 9.01771 14.2563 9.09824 14.1476C9.43944 13.687 9.66985 13.1522 10.0115 12.6908C10.3133 12.2834 10.7224 12.0518 11.2269 12.0028C11.8244 11.9447 12.4271 12.0275 13.0243 11.9694C13.1596 11.9563 13.208 11.9283 13.2889 11.8189C13.5891 11.4131 13.872 10.942 14.0861 10.4863C14.1471 10.3564 14.1472 10.2982 14.0861 10.1681C13.8513 9.66861 13.5017 9.23061 13.2667 8.73044C13.0397 8.24717 13.0407 7.7515 13.2677 7.26854C13.5026 6.7689 13.8513 6.33106 14.0861 5.8319C14.1472 5.7018 14.1471 5.64359 14.0861 5.51366ZM15.3035 6.40373C15.0685 6.90359 14.7188 7.34119 14.4841 7.84037C14.4231 7.97025 14.423 8.02855 14.4841 8.15861C14.7189 8.65833 15.0685 9.09611 15.3035 9.59626C15.5308 10.0801 15.5308 10.5744 15.3035 11.0582C15.052 11.5933 14.7225 12.1426 14.37 12.6191C14.0685 13.0265 13.6581 13.259 13.1536 13.3081C12.5566 13.366 11.9541 13.2835 11.3573 13.3414C11.2228 13.3545 11.1731 13.3823 11.0926 13.491C10.7511 13.9521 10.521 14.4864 10.1793 14.9478C9.87828 15.3542 9.46719 15.5869 8.96387 15.6358C8.34008 15.6964 7.66194 15.6966 7.03623 15.6358C6.53291 15.5869 6.12182 15.3542 5.82084 14.9478C5.47911 14.4863 5.24878 13.9517 4.90753 13.491C4.82701 13.3823 4.77734 13.3545 4.64284 13.3414C4.04647 13.2835 3.44373 13.366 2.84653 13.3081C2.34201 13.259 1.93164 13.0265 1.63013 12.6191C1.27867 12.144 0.948453 11.5941 0.696621 11.0582C0.469315 10.5744 0.469279 10.0801 0.696621 9.59626C0.931628 9.09613 1.2813 8.65807 1.51597 8.15861C1.57708 8.02855 1.57702 7.97025 1.51597 7.84037C1.28117 7.34095 0.931635 6.9036 0.696621 6.40373C0.469213 5.91992 0.469367 5.42562 0.696621 4.94183C0.948441 4.40587 1.27868 3.85598 1.63013 3.38092C1.93164 2.97349 2.34201 2.74095 2.84653 2.6919C3.44353 2.63397 4.04599 2.71649 4.64284 2.65856C4.77734 2.64549 4.82701 2.61774 4.90753 2.50904C5.24905 2.04792 5.47913 1.51362 5.82084 1.05219C6.12182 0.645806 6.53291 0.413119 7.03623 0.364178C7.66002 0.303556 8.33816 0.303369 8.96387 0.364178C9.46719 0.413119 9.87828 0.645806 10.1793 1.05219C10.521 1.51365 10.7513 2.04828 11.0926 2.50904C11.1731 2.61774 11.2228 2.64549 11.3573 2.65856C11.9541 2.71649 12.5566 2.63397 13.1536 2.6919C13.6581 2.74095 14.0685 2.97349 14.37 3.38092C14.7214 3.85598 15.0517 4.40587 15.3035 4.94183C15.5307 5.42562 15.5309 5.91992 15.3035 6.40373Z" fill="currentColor"></path><path d="M9.13764 7.99999C9.13764 7.3715 8.62855 6.8624 8.00005 6.8624C7.37155 6.8624 6.86246 7.3715 6.86246 7.99999C6.86246 8.62849 7.37155 9.13759 8.00005 9.13759C8.62855 9.13759 9.13764 8.62849 9.13764 7.99999ZM10.4834 7.99999C10.4834 9.37126 9.37132 10.4833 8.00005 10.4833C6.62878 10.4833 5.51674 9.37126 5.51674 7.99999C5.51674 6.62873 6.62878 5.51669 8.00005 5.51669C9.37132 5.51669 10.4834 6.62873 10.4834 7.99999Z" fill="currentColor"></path></svg></span><span class="settingsLabel-ac14ac">设置</span></button></div></div><main class="main-_9fdf5"><div class="content-_9fdf5"><div class="container-_1f155"><div class="welcome-_1f155"><div class="greeting-_1f155">今天有什么可以帮到你？</div><div class="wrapper-ed6f47 home-ed6f47"><div class="textareaWrapper-ed6f47"><textarea class="textarea-ed6f47" placeholder="请输入消息" rows="2"></textarea><div class="mirror-ed6f47" aria-hidden="true">
+</div></div><div class="functionRow-ed6f47"><div class="toggles-ed6f47"><span class="trigger-_94788"><button type="button" class="toggle-ed6f47" aria-label="深度思考" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M7.06431 5.93342C7.68763 5.93342 8.19307 6.43904 8.19322 7.06233C8.19322 7.68573 7.68772 8.19123 7.06431 8.19123C6.44099 8.19113 5.9354 7.68567 5.9354 7.06233C5.93555 6.43911 6.44108 5.93353 7.06431 5.93342Z" fill="currentColor"></path><path fill-rule="evenodd" clip-rule="evenodd" d="M8.6815 0.963693C10.1169 0.447019 11.6266 0.374829 12.5633 1.31135C13.5 2.24805 13.4277 3.75776 12.911 5.19319C12.7126 5.74431 12.4386 6.31796 12.0965 6.89729C12.4969 7.54638 12.8141 8.19018 13.036 8.80647C13.5527 10.2419 13.6251 11.7516 12.6883 12.6883C11.7516 13.625 10.242 13.5527 8.8065 13.036C8.19022 12.8141 7.54641 12.4969 6.89732 12.0965C6.31797 12.4386 5.74435 12.7125 5.19322 12.911C3.75777 13.4276 2.2481 13.5 1.31138 12.5633C0.374859 11.6266 0.447049 10.1168 0.963724 8.68147C1.17185 8.10338 1.46321 7.50063 1.82896 6.8924C1.52182 6.35711 1.27235 5.82825 1.08872 5.31819C0.572068 3.88278 0.499714 2.37306 1.43638 1.43635C2.37308 0.499655 3.8828 0.572044 5.31822 1.08869C5.82828 1.27232 6.35715 1.5218 6.89243 1.82893C7.50066 1.46318 8.10341 1.17181 8.6815 0.963693ZM11.3573 8.01154C10.9083 8.62253 10.3901 9.22873 9.80943 9.8094C9.22877 10.3901 8.62255 10.9083 8.01158 11.3572C8.4257 11.5841 8.8287 11.7688 9.21275 11.9071C10.5456 12.3868 11.4246 12.2547 11.8397 11.8397C12.2548 11.4246 12.3869 10.5456 11.9071 9.21272C11.7688 8.82866 11.5841 8.42568 11.3573 8.01154ZM2.56529 8.02912C2.37344 8.39322 2.21495 8.74796 2.09263 9.08772C1.61291 10.4204 1.74512 11.2995 2.16001 11.7147C2.57505 12.1297 3.45415 12.2618 4.78697 11.7821C5.11057 11.6656 5.44786 11.5164 5.7938 11.3367C5.249 10.9223 4.70922 10.4533 4.19029 9.9344C3.57578 9.31987 3.03169 8.67633 2.56529 8.02912ZM6.90708 3.2469C6.24065 3.70479 5.5646 4.26321 4.91392 4.91389C4.26325 5.56456 3.70482 6.24063 3.24693 6.90705C3.72674 7.63325 4.32777 8.37459 5.03892 9.08576C5.64943 9.69627 6.28183 10.2265 6.90806 10.6678C7.59368 10.2025 8.2908 9.63076 8.96079 8.96076C9.6308 8.29075 10.2025 7.59366 10.6678 6.90803C10.2265 6.2818 9.69631 5.6494 9.08579 5.03889C8.37462 4.32773 7.63328 3.72672 6.90708 3.2469ZM11.7147 2.15998C11.2996 1.74509 10.4204 1.61288 9.08775 2.0926C8.74835 2.21479 8.39382 2.37271 8.03013 2.56428C8.67728 3.03065 9.31995 3.5758 9.93443 4.19026C10.4534 4.7092 10.9223 5.24896 11.3368 5.79377C11.5164 5.44785 11.6656 5.11052 11.7821 4.78694C12.2618 3.45416 12.1297 2.57502 11.7147 2.15998ZM4.91197 2.2176C3.57922 1.73788 2.70004 1.86995 2.28501 2.28498C1.87001 2.70003 1.73791 3.5792 2.21763 4.91194C2.31709 5.18822 2.44112 5.47427 2.58677 5.7674C3.01931 5.1887 3.51474 4.6158 4.06529 4.06526C4.61584 3.5147 5.18872 3.01928 5.76743 2.58674C5.47431 2.4411 5.18824 2.31706 4.91197 2.2176Z" fill="currentColor"></path></svg><span class="toggleLabel-ed6f47">深度思考</span></button></span><span class="trigger-_94788"><button type="button" class="toggle-ed6f47" aria-label="智能搜索" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" d="M7 0.150391C10.7832 0.150391 13.8496 3.21685 13.8496 7C13.8496 10.7832 10.7832 13.8496 7 13.8496C3.21685 13.8496 0.150391 10.7832 0.150391 7C0.150391 3.21685 3.21685 0.150391 7 0.150391ZM5.37793 7.59961C5.42667 9.03204 5.64751 10.2965 5.97363 11.2197C6.15993 11.7471 6.36943 12.1301 6.57324 12.3701C6.77748 12.6105 6.9234 12.6504 7 12.6504C7.0766 12.6504 7.22252 12.6105 7.42676 12.3701C7.63057 12.1301 7.84007 11.7471 8.02637 11.2197C8.35249 10.2965 8.57333 9.03204 8.62207 7.59961H5.37793ZM1.38184 7.59961C1.61453 9.80492 3.1159 11.6304 5.14258 12.3359C5.03265 12.1128 4.93224 11.8724 4.84277 11.6191C4.46339 10.5451 4.22772 9.13988 4.17871 7.59961H1.38184ZM9.82129 7.59961C9.77228 9.13988 9.53661 10.5451 9.15723 11.6191C9.06771 11.8726 8.96645 12.1127 8.85645 12.3359C10.8836 11.6307 12.3854 9.80524 12.6182 7.59961H9.82129ZM7 1.34961C6.9234 1.34961 6.77748 1.38949 6.57324 1.62988C6.36943 1.86988 6.15993 2.25291 5.97363 2.78027C5.64751 3.70351 5.42667 4.96796 5.37793 6.40039H8.62207C8.57333 4.96796 8.35249 3.70351 8.02637 2.78027C7.84007 2.25291 7.63057 1.86988 7.42676 1.62988C7.22252 1.38949 7.0766 1.34961 7 1.34961ZM8.85645 1.66309C8.9666 1.88656 9.0676 2.12715 9.15723 2.38086C9.53661 3.45487 9.77228 4.86012 9.82129 6.40039H12.6182C12.3854 4.19465 10.8837 2.36828 8.85645 1.66309ZM5.14258 1.66309C3.11575 2.3685 1.61454 4.19497 1.38184 6.40039H4.17871C4.22772 4.86012 4.46339 3.45487 4.84277 2.38086C4.93234 2.1273 5.03249 1.88645 5.14258 1.66309Z" fill="currentColor"></path></svg><span class="toggleLabel-ed6f47">智能搜索</span></button></span></div><div class="right-ed6f47"><span class="trigger-_94788"><button type="button" class="button-_1bdad" aria-label="语音输入" aria-pressed="false" aria-disabled="false"><svg width="16" height="16" viewBox="-1.4937 -0.4304 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M13.1392 8.4347A6.8543 6.8543 0 0 1 0.0021 8.4347L1.3765 8.1186A5.4476 5.4476 0 0 0 11.7648 8.1186ZM10.243 6.9412C10.243 8.9694 8.5987 10.6137 6.5705 10.6137C4.5422 10.6137 2.8979 8.9694 2.8979 6.9412L2.8979 3.6725C2.8979 1.6443 4.5422 0 6.5705 0C8.5987 0 10.243 1.6443 10.243 3.6725ZM8.8364 3.6726C8.8364 2.4211 7.8219 1.4066 6.5705 1.4066C5.319 1.4066 4.3045 2.4211 4.3045 3.6726L4.3045 6.9411C4.3045 8.1925 5.319 9.207 6.5705 9.207C7.8219 9.207 8.8364 8.1925 8.8364 6.9411ZM5.8675 12.7393H7.2741V15.6391H5.8675Z" fill="currentColor"></path></svg></button></span><span class="trigger-_94788"><button type="button" class="button-_7c3cd m-_7c3cd primary-_7c3cd" aria-label="上传文件"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M5.5498 9.75V5H6.9502V9.75C6.9502 10.3299 7.4201 10.7998 8 10.7998C8.5799 10.7998 9.0498 10.3299 9.0498 9.75V4.5C9.0498 2.9536 7.7964 1.7002 6.25 1.7002C4.7036 1.7002 3.4502 2.9536 3.4502 4.5V9.75C3.4502 12.2629 5.4871 14.2998 8 14.2998C10.5129 14.2998 12.5498 12.2629 12.5498 9.75V4H13.9502V9.75C13.9502 13.0361 11.2861 15.7002 8 15.7002C4.71391 15.7002 2.0498 13.0361 2.0498 9.75V4.5C2.04981 2.1804 3.9304 0.299806 6.25 0.299805C8.5696 0.299805 10.4502 2.1804 10.4502 4.5V9.75C10.4502 11.1031 9.3531 12.2002 8 12.2002C6.6469 12.2002 5.5498 11.1031 5.5498 9.75Z" fill="currentColor"></path></svg></button></span><input type="file" multiple="" hidden="" accept=".wxml,.wxss,.wxs,.axml,.acss,.sjs,.swan,.ttml,.ttss,.qml,.qss,.pdf,.png,.jpg,.jpeg,.svg,.svgz,.bmp,.gif,.webp,.ico,.xbm,.dib,.pjp,.tif,.pjpeg,.avif,.apng,.tiff,.jfif,.txt,.md,.csv,.tsv,.html,.json,.log,.dot,.go,.h,.c,.cpp,.cxx,.cc,.cs,.java,.js,.css,.jsp,.php,.py,.py3,.asp,.yaml,.yml,.ini,.conf,.ts,.tsx,.doc,.docx,.ppt,.pptx,.xls,.xlsx,.abap,.asc,.ash,.ampl,.mod,.g4,.apib,.apl,.dyalog,.asax,.ascx,.ashx,.asmx,.aspx,.axd,.dats,.hats,.sats,.as,.adb,.ada,.ads,.agda,.als,.apacheconf,.vhost,.cls,.applescript,.scpt,.arc,.ino,.asciidoc,.adoc,.aj,.asm,.a51,.inc,.nasm,.aug,.ahk,.ahkl,.au3,.awk,.auk,.gawk,.mawk,.nawk,.bat,.cmd,.befunge,.bison,.bb,.decls,.bmx,.bsv,.boo,.b,.bf,.brs,.bro,.cats,.idc,.w,.cake,.cshtml,.csx,.c++,.cp,.h++,.hh,.hpp,.hxx,.inl,.ipp,.tcc,.tpp,.c-objdump,.chs,.clp,.cmake,.in,.cob,.cbl,.ccp,.cobol,.cpy,.capnp,.mss,.ceylon,.chpl,.ch,.ck,.cirru,.clw,.icl,.dcl,.click,.clj,.boot,.cl2,.cljc,.cljs,.hl,.cljscm,.cljx,.hic,.coffee,._coffee,.cjsx,.cjs,.cts,.mjs,.mts,.cson,.iced,.cfm,.cfml,.cfc,.lisp,.asd,.cl,.l,.lsp,.ny,.podsl,.sexp,.cps,.coq,.v,.cppobjdump,.c++-objdump,.c++objdump,.cpp-objdump,.cxx-objdump,.creole,.cr,.feature,.cu,.cuh,.cy,.pyx,.pxd,.pxi,.d,.di,.d-objdump,.com,.dm,.zone,.arpa,.darcspatch,.dpatch,.dart,.diff,.patch,.dockerfile,.djs,.dylan,.dyl,.intr,.lid,.E,.ecl,.eclxml,.sch,.brd,.epj,.e,.ex,.exs,.elm,.el,.emacs,.desktop,.em,.emberscript,.erl,.es,.escript,.hrl,.xrl,.yrl,.fs,.fsi,.fsx,.fx,.flux,.f90,.f,.f03,.f08,.f77,.f95,.for,.fpp,.factor,.fy,.fancypack,.fan,.fth,.4th,.forth,.fr,.frt,.ftl,.g,.gco,.gcode,.gms,.gap,.gd,.gi,.tst,.s,.ms,.glsl,.fp,.frag,.frg,.fsh,.fshader,.geo,.geom,.glslv,.gshader,.shader,.vert,.vrx,.vsh,.vshader,.gml,.kid,.ebuild,.eclass,.po,.pot,.glf,.gp,.gnu,.gnuplot,.plot,.plt,.golo,.gs,.gst,.gsx,.vark,.grace,.gradle,.gf,.graphql,.gv,.man,.1in,.1m,.1x,.3in,.3m,.3qt,.3x,.me,.n,.rno,.roff,.groovy,.grt,.gtpl,.gvy,.gsp,.hcl,.tf,.hlsl,.fxh,.hlsli,.htm,.st,.xht,.xhtml,.mustache,.jinja,.eex,.erb,.deface,.phtml,.http,.haml,.handlebars,.hbs,.hb,.hs,.hsc,.hx,.hxsl,.hy,.pro,.dlm,.ipf,.cfg,.prefs,.properties,.irclog,.weechatlog,.idr,.lidr,.ni,.i7x,.iss,.io,.ik,.thy,.ijs,.flex,.jflex,.geojson,.lock,.topojson,.json5,.jsonld,.jq,.jsx,.jade,.j,._js,.bones,.es6,.jake,.jsb,.jscad,.jsfl,.jsm,.jss,.njs,.pac,.ssjs,.sublime-build,.sublime-commands,.sublime-completions,.sublime-keymap,.sublime-macro,.sublime-menu,.sublime-mousemap,.sublime-project,.sublime-settings,.sublime-theme,.sublime-workspace,.sublime_metrics,.sublime_session,.xsjs,.xsjslib,.jl,.ipynb,.krl,.kicad_pcb,.kit,.kt,.ktm,.kts,.lfe,.ll,.lol,.lsl,.lslp,.lvproj,.lasso,.las,.lasso8,.lasso9,.ldml,.latte,.lean,.hlean,.less,.lex,.ly,.ily,.m,.ld,.lds,.liquid,.lagda,.litcoffee,.lhs,.ls,._ls,.xm,.x,.xi,.lgt,.logtalk,.lookml,.lua,.fcgi,.nse,.pd_lua,.rbxs,.wlua,.mumps,.m4,.mcfunction,.mcr,.mtml,.muf,.mak,.mk,.mkfile,.mako,.mao,.markdown,.mkd,.mkdn,.mkdown,.ron,.mask,.mathematica,.cdf,.ma,.map,.mt,.nb,.nbp,.wl,.wlt,.matlab,.maxpat,.maxhelp,.maxproj,.mxt,.pat,.mediawiki,.wiki,.moo,.metal,.minid,.druby,.duby,.mir,.mirah,.mo,.mms,.mmk,.monkey,.moon,.myt,.ncl,.nl,.nsi,.nsh,.axs,.axi,.nlogo,.nginxconf,.nim,.nimrod,.ninja,.nit,.nix,.nu,.numpy,.numpyw,.numsc,.ml,.eliom,.eliomi,.ml4,.mli,.mll,.mly,.objdump,.mm,.sj,.omgrofl,.opa,.opal,.opencl,.p,.scad,.org,.ox,.oxh,.oxo,.oxygene,.oz,.pwn,.aw,.ctp,.php3,.php4,.php5,.php6,.php7,.php8,.phps,.phpt,.pls,.pck,.pkb,.pks,.plb,.plsql,.sql,.pov,.pan,.psc,.parrot,.pasm,.pir,.pas,.dfm,.dpr,.lpr,.pp,.pl,.al,.cgi,.perl,.ph,.plx,.pm,.pod,.psgi,.t,.6pl,.6pm,.nqp,.p6,.p6l,.p6m,.pl6,.pm6,.pkl,.pig,.pike,.pmod,.pogo,.pony,.ps,.eps,.ps1,.psd1,.psm1,.pde,.prolog,.yap,.spin,.proto,.pub,.pd,.pb,.pbi,.purs,.bzl,.gyp,.lmi,.pyde,.pyi,.pyp,.pyt,.pyw,.rpy,.tac,.wsgi,.xpy,.pytb,.qbs,.pri,.r,.rd,.rsx,.raml,.rdoc,.rbbas,.rbfrm,.rbmnu,.rbres,.rbtbar,.rbuistate,.rhtml,.rmd,.rkt,.rktd,.rktl,.scrbl,.rl,.raw,.reb,.r2,.r3,.rebol,.red,.reds,.cw,.rs,.rsh,.robot,.rg,.rb,.builder,.gemspec,.god,.irbrc,.jbuilder,.mspec,.pluginspec,.podspec,.rabl,.rake,.rbuild,.rbw,.rbx,.ru,.ruby,.thor,.watchr,.sas,.scss,.smt2,.smt,.sparql,.rq,.sqf,.hqf,.cql,.ddl,.prc,.tab,.udf,.viw,.db2,.ston,.sage,.sagews,.sls,.sass,.scala,.sbt,.sc,.scaml,.scm,.sld,.sps,.ss,.sci,.sce,.self,.sh,.bash,.bats,.command,.ksh,.tmux,.tool,.zsh,.sh-session,.shen,.sl,.slim,.smali,.tpl,.sp,.sma,.nut,.stan,.ML,.fun,.sig,.sml,.do,.ado,.doh,.ihlp,.mata,.matah,.sthlp,.styl,.scd,.swift,.sv,.svh,.vh,.toml,.txl,.tcl,.adp,.tm,.tcsh,.csh,.tex,.aux,.bbx,.bib,.cbx,.dtx,.ins,.lbx,.ltx,.mkii,.mkiv,.mkvi,.sty,.toc,.tea,.no,.textile,.thrift,.tu,.ttl,.twig,.upc,.anim,.asset,.meta,.prefab,.unity,.uno,.uc,.ur,.urs,.vcl,.vhdl,.vhd,.vhf,.vhi,.vho,.vhs,.vht,.vhw,.vala,.vapi,.veo,.vim,.vb,.bas,.frm,.frx,.vba,.vbhtml,.vbs,.volt,.vue,.owl,.webidl,.x10,.xc,.xml,.ant,.ccxml,.clixml,.cproject,.csl,.csproj,.ct,.dita,.ditamap,.ditaval,.config,.dotsettings,.filters,.fsproj,.fxml,.glade,.grxml,.iml,.ivy,.jelly,.jsproj,.kml,.launch,.mdpolicy,.mxml,.nproj,.nuspec,.odd,.osm,.plist,.props,.ps1xml,.psc1,.pt,.rdf,.rss,.scxml,.srdf,.storyboard,.stTheme,.sublime-snippet,.targets,.tmCommand,.tml,.tmLanguage,.tmPreferences,.tmSnippet,.tmTheme,.ui,.urdf,.ux,.vbproj,.vcxproj,.vssettings,.vxml,.wsdl,.wsf,.wxi,.wxl,.x3d,.xacro,.xaml,.xib,.xlf,.xliff,.xmi,.dist,.xproj,.xsd,.xul,.zcml,.xsp-config,.metadata,.xpl,.xproc,.xquery,.xq,.xql,.xqm,.xqy,.xs,.xslt,.xsl,.xojo_code,.xojo_menu,.xojo_report,.xojo_script,.xojo_toolbar,.xojo_window,.xtend,.reek,.rviz,.sublime-syntax,.syntax,.yang,.y,.yacc,.yy,.zep,.zimpl,.zmpl,.zpl,.ec,.eh,.edn,.fish,.mu,.nc,.ooc,.rst,.rest,.wisp,.prg,.prw,.gitignore,.gitkeep,.gitmodules,.example,.avifs,.blp,.bufr,.bw,.cur,.dcx,.dds,.emf,.fit,.fits,.flc,.fli,.ftc,.ftu,.gbr,.grib,.h5,.hdf,.hif,.icb,.icns,.iim,.im,.j2c,.j2k,.jp2,.jpc,.jpe,.jpf,.jpx,.mpeg,.mpg,.msp,.pbm,.pcd,.pcx,.pfm,.pgm,.pnm,.ppm,.psd,.pxr,.qoi,.ras,.rgb,.rgba,.sgi,.tga,.vda,.vst,.wmf,.xpm,.epub,.mobi"><button type="button" class="sendButton-ed6f47 disabled-ed6f47" aria-label="发送" aria-disabled="true"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M8.3125 0.980206C8.66767 1.05312 8.97902 1.2042 9.2627 1.43235C9.48724 1.613 9.73029 1.85795 9.97949 2.10716L14.707 6.8347L13.293 8.24876L9 3.95579V15.0417H7V3.95579L2.70703 8.24876L1.29297 6.8347L6.02051 2.10716C6.26971 1.85795 6.51277 1.613 6.7373 1.43235C6.97662 1.23988 7.28445 1.04404 7.6875 0.980206C7.8973 0.947029 8.1031 0.955183 8.3125 0.980206Z" fill="currentColor"></path></svg></button></div></div></div></div></div></div></main></div></div></body></html>
