@@ -9,7 +9,7 @@
 //   - CORS 只允许本站
 
 const DEFAULT_UPSTREAM = "https://api.ginka.cloud";
-const SITE = "lmqdd-deepseek.netlify.app";
+const SITE = "lmqdd-ds.netlify.app";
 const SITE_ORIGIN = "https://" + SITE;
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -85,7 +85,7 @@ let limiterStore = null;
 function getLimiterStore() {
   if (limiterStore) return limiterStore;
   const token = envGet("BLOBS_TOKEN");
-  const siteID = envGet("SITE_ID") || "3b0a01bb-effd-4b11-a22f-a9cea59afd63";
+  const siteID = envGet("SITE_ID") || "95ec395f-1386-4a6d-b457-3bb15c0857e5";
   if (!token) return null;
   try {
     limiterStore = getStore({ name: "lmqdd-ratelimit", siteID, token, consistency: "strong" });
