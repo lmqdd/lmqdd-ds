@@ -20,7 +20,8 @@ import { getStore } from "@netlify/blobs";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": SITE_ORIGIN,
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, Accept, X-Requested-With, X-Ds-Pow-Response",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Api-Key, Anthropic-Version, Anthropic-Beta, Accept, X-Requested-With, X-Ds-Pow-Response, X-Ds-Route",
+  "Access-Control-Expose-Headers": "X-Lmqdd-Route",
   "Access-Control-Max-Age": "86400",
   Vary: "Origin"
 };
@@ -243,51 +244,123 @@ function sanitizeError(status) {
   return { error: { message: map[status] || "上游返回错误（" + status + "）", type: "upstream_error", status } };
 }
 
+/* ===== 线路配置 =====
+   线路1：UPSTREAM（默认 api.ginka.cloud）+ GINKA_API_KEY，模型不变（即原来的线路）
+   线路2：同线路1，但 Key 换成 GINKA_API_KEY_2，其他不变
+   线路3：DeepSeek 官方 Anthropic 兼容端点 + DEEPSEEK_API_KEY，模型强制 deepseek-flash
+   Auto：按 1 → 2 → 3 依次尝试，某个线路报错（网络失败 / 非 2xx）才切下一个 */
+
+const DEEPSEEK_OFFICIAL_BASE = "https://api.deepseek.com/anthropic";
+const DEEPSEEK_MODEL_DEFAULT = "deepseek-flash";
+
+function normalizeRoute(v) {
+  const s = String(v || "").trim().toLowerCase();
+  if (s === "1" || s === "2" || s === "3") return s;
+  return "auto";
+}
+
+function proxyRoutes() {
+  const base1 = upstreamBase();
+  const base2 = String(envGet("UPSTREAM_2") || base1).replace(/\/+$/, "");
+  const base3 = String(envGet("DEEPSEEK_UPSTREAM") || DEEPSEEK_OFFICIAL_BASE).replace(/\/+$/, "");
+  return {
+    "1": { id: "1", base: base1, key: envGet("GINKA_API_KEY"), model: "" },
+    "2": { id: "2", base: base2, key: envGet("GINKA_API_KEY_2"), model: "" },
+    "3": {
+      id: "3",
+      base: base3,
+      key: envGet("DEEPSEEK_API_KEY"),
+      model: String(envGet("DEEPSEEK_MODEL") || DEEPSEEK_MODEL_DEFAULT)
+    }
+  };
+}
+
+function withModelOverride(bodyText, model) {
+  if (!bodyText || !model) return bodyText;
+  let obj;
+  try { obj = JSON.parse(bodyText); } catch (e) { return bodyText; }
+  if (!obj || typeof obj !== "object") return bodyText;
+  if (obj.model === model) return bodyText;
+  obj.model = model;
+  return JSON.stringify(obj);
+}
+
 async function proxyV1(request, url) {
-  const apiKey = envGet("GINKA_API_KEY");
-  if (!apiKey) return json({ error: { message: "服务端没有配置 Key", type: "config_error" } }, 500);
+  const requested = normalizeRoute(request.headers.get("x-ds-route"));
+  const routes = proxyRoutes();
+  const order = requested === "auto" ? ["1", "2", "3"] : [requested];
 
-  const headers = new Headers(request.headers);
-  headers.delete("host");
-  headers.delete("content-length");
-  headers.delete("x-api-key");
-  headers.delete("authorization");
-  headers.delete("accept-encoding");
-  headers.delete("cookie");
-  headers.set("x-api-key", apiKey);
-  headers.set("Authorization", "Bearer " + apiKey);
-
-  const init = { method: request.method, headers, redirect: "manual" };
-
+  // 请求体只读一次；自动切换线路时复用
+  let bodyText = "";
   if (request.method !== "GET" && request.method !== "HEAD") {
     const body = await readBodyLimited(request);
     if (body.tooLarge) {
       return json({ error: { message: "请求体太大（上限 2MB）", type: "payload_too_large" } }, 413);
     }
-    init.body = clampOutputTokens(body.text);
+    bodyText = clampOutputTokens(body.text);
+  }
+
+  let lastFailure = null;
+
+  for (const id of order) {
+    const route = routes[id];
+    if (!route || !route.key) {
+      lastFailure = {
+        status: 500,
+        payload: { error: { message: "服务端没有配置该线路的 Key", type: "config_error" } }
+      };
+      continue;
+    }
+
+    const headers = new Headers(request.headers);
+    headers.delete("host");
+    headers.delete("content-length");
     headers.delete("content-encoding");
+    headers.delete("x-api-key");
+    headers.delete("authorization");
+    headers.delete("accept-encoding");
+    headers.delete("cookie");
+    headers.delete("x-ds-route");
+    headers.delete("origin");
+    headers.delete("referer");
+    headers.set("x-api-key", route.key);
+    headers.set("Authorization", "Bearer " + route.key);
+
+    const init = { method: request.method, headers, redirect: "manual" };
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      init.body = withModelOverride(bodyText, route.model);
+    }
+
+    let upstream;
+    try {
+      upstream = await fetch(route.base + url.pathname + url.search, init);
+    } catch (e) {
+      lastFailure = { status: 502, payload: { error: { message: "上游请求失败", type: "proxy_error" } } };
+      continue;
+    }
+
+    if (!upstream.ok) {
+      try { await upstream.body?.cancel(); } catch (e) {}
+      lastFailure = { status: upstream.status, payload: sanitizeError(upstream.status) };
+      continue;
+    }
+
+    const outHeaders = new Headers(upstream.headers);
+    outHeaders.delete("content-length");
+    outHeaders.delete("content-encoding");
+    outHeaders.delete("transfer-encoding");
+    outHeaders.delete("connection");
+    outHeaders.set("x-lmqdd-route", route.id);
+    for (const [k, v] of Object.entries(CORS_HEADERS)) outHeaders.set(k, v);
+
+    return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
   }
 
-  let upstream;
-  try {
-    upstream = await fetch(upstreamBase() + url.pathname + url.search, init);
-  } catch (e) {
-    return json({ error: { message: "上游请求失败", type: "proxy_error" } }, 502);
-  }
-
-  if (!upstream.ok) {
-    try { await upstream.body?.cancel(); } catch (e) {}
-    return json(sanitizeError(upstream.status), upstream.status);
-  }
-
-  const outHeaders = new Headers(upstream.headers);
-  outHeaders.delete("content-length");
-  outHeaders.delete("content-encoding");
-  outHeaders.delete("transfer-encoding");
-  outHeaders.delete("connection");
-  for (const [k, v] of Object.entries(CORS_HEADERS)) outHeaders.set(k, v);
-
-  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
+  const fail = lastFailure || {
+    status: 502,
+    payload: { error: { message: "线路全部不可用", type: "proxy_error" } }
+  };
+  return json(fail.payload, fail.status);
 }
 
 /* ===== 搜索 ===== */
